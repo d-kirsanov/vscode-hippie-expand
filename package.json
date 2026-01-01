@@ -1,0 +1,39 @@
+{
+  "name": "vscode-hippie-expand",
+  "displayName": "VSCode Hippie Expand",
+  "description": "Completion based on words from the current document (proximity, bigrams, cycling)",
+  "version": "0.0.1",
+  "pricing": "Free",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "configuration": {
+      "title": "Hippie Expand",
+      "properties": {
+        "hippieExpand.languages": {
+          "type": "array",
+          "default": ["markdown", "plaintext", "myary"],
+          "description": "List of language IDs where Hippie Expand should be active."
+        }
+      }
+    }
+  },
+  "main": "./out/extension.js",
+  "scripts": {
+    "compile": "tsc -p ./"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.3.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/d-kirsanov/vscode-hippie-expand.git"
+  },
+  "homepage": "https://github.com/microsoft/vscode-wordcount/blob/main/README.md",
+  "license": "MIT"
+}

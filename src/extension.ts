@@ -1,0 +1,380 @@
+import * as vscode from 'vscode';
+
+/* ================= CONFIG ================= */
+
+const WINDOW_SIZE = 200_000; // Fixed window size
+const SCAN_CHUNK_TIME = 10; // Milliseconds of processing per idle tick
+const MAX_COMPLETIONS = 30;
+
+/* ================= TYPES ================= */
+
+interface Token {
+    word: string;
+    offset: number;
+}
+
+interface ProcessedCache {
+    tokens: Token[];
+    wordToIndices: Map<string, number[]>;
+    tokenOffsets: number[]; // <--- Add this to avoid .map() during search
+    cursorOffset: number;
+}
+
+class DocumentState {
+    // The "ready" cache currently used for completions
+    public activeCache?: ProcessedCache;
+    
+    // Snapshot logic
+    public pendingSnapshot?: { text: string; startOffset: number; cursorOffset: number };
+    public isIndexing = false;
+    private idleTimer?: ReturnType<typeof setTimeout>;
+
+    constructor(public doc: vscode.TextDocument) {}
+
+    public scheduleUpdate(cursorOffset: number) {
+        // Take a fresh snapshot of the fixed window
+        const start = Math.max(0, cursorOffset - WINDOW_SIZE);
+        const end = Math.min(this.doc.getText().length, cursorOffset + WINDOW_SIZE);
+        
+        this.pendingSnapshot = {
+            text: this.doc.getText(new vscode.Range(this.doc.positionAt(start), this.doc.positionAt(end))),
+            startOffset: start,
+            cursorOffset: cursorOffset
+        };
+
+        if (!this.isIndexing) {
+            this.processNextSnapshot();
+        }
+    }
+
+    private async processNextSnapshot() {
+        if (!this.pendingSnapshot) return;
+
+        this.isIndexing = true;
+        const snapshot = this.pendingSnapshot;
+        this.pendingSnapshot = undefined; // We are now working on the "latest"
+
+        const tokens: Token[] = [];
+        const wordToIndices = new Map<string, number[]>();
+        const re = /\p{L}+/gu;
+        
+        // Chunked processing to keep UI responsive
+        let match;
+        let lastYield = Date.now();
+
+        while ((match = re.exec(snapshot.text))) {
+            const word = match[0];
+            const tokenIdx = tokens.length;
+            tokens.push({ word, offset: snapshot.startOffset + match.index });
+
+            if (!wordToIndices.has(word)) wordToIndices.set(word, []);
+            wordToIndices.get(word)!.push(tokenIdx);
+
+            // Yield to event loop if chunk takes too long
+            if (Date.now() - lastYield > SCAN_CHUNK_TIME) {
+                await new Promise(resolve => setTimeout(resolve, 0));
+                lastYield = Date.now();
+            }
+        }
+
+        const tokenOffsets = tokens.map(t => t.offset); // Do this once per indexing
+        // ATOMIC SWAP: New cache is ready
+        this.activeCache = { 
+            tokens, 
+            wordToIndices, 
+            tokenOffsets,
+            cursorOffset: snapshot.cursorOffset 
+        };        
+
+        this.isIndexing = false;
+
+        // If a new snapshot arrived while we were indexing, start again
+        if (this.pendingSnapshot) {
+            this.processNextSnapshot();
+        }
+    }
+}
+
+const states = new WeakMap<vscode.TextDocument, DocumentState>();
+
+/* ================= ACTIVATE ================= */
+
+let providerRegistration: vscode.Disposable | undefined;
+
+export function activate(ctx: vscode.ExtensionContext) {
+
+    const getSelector = () => {
+        const config = vscode.workspace.getConfiguration('hippieExpand');
+        const languages = config.get<string[]>('languages') || ['*'];
+
+        // Create the selector dynamically from settings
+        const selector: vscode.DocumentSelector = languages.map(lang => ({ language: lang }));
+
+        return selector;
+    }
+
+    // Function to register the provider based on current settings
+    const registerProvider = () => {
+        // Clean up existing registration if it exists
+        if (providerRegistration) {
+            providerRegistration.dispose();
+        }
+
+        providerRegistration = vscode.languages.registerCompletionItemProvider(
+            getSelector(),
+            { provideCompletionItems },
+            ' ' // Trigger characters
+        );
+        
+        ctx.subscriptions.push(providerRegistration);
+    };
+
+    // Register initially
+    registerProvider();
+
+    // Re-register if the user changes the language list in settings
+    ctx.subscriptions.push(
+        vscode.workspace.onDidChangeConfiguration(e => {
+            if (e.affectsConfiguration('hippieExpand.languages')) {
+                registerProvider();
+            }
+        })
+    );
+    
+    const trigger = (editor?: vscode.TextEditor, shouldFlash: boolean = false) => {
+        if (!editor) return;
+        const doc = editor.document;
+
+        // 1. Check if the document matches our Hippie criteria
+        if (vscode.languages.match(getSelector(), doc) === 0) return;
+
+        let state = states.get(doc);
+        if (!state) {
+            state = new DocumentState(doc);
+            states.set(doc, state);
+            // Flash ONLY if it's the first time we're seeing this file and it's active
+            if (shouldFlash) {
+                vscode.window.setStatusBarMessage('$(zap) Hippie Expand Active', 3000);
+            }
+        }
+        state.scheduleUpdate(doc.offsetAt(editor.selection.active));
+    };
+
+    // When switching tabs
+    ctx.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(e => trigger(e, true)));
+    
+    // When typing or moving cursor (don't flash on every move)
+    ctx.subscriptions.push(vscode.window.onDidChangeTextEditorSelection(e => trigger(e.textEditor, false)));
+    
+    // On startup
+    if (vscode.window.activeTextEditor) {
+        trigger(vscode.window.activeTextEditor, true);
+    }
+}
+
+/* ================= REFINED PROVIDER ================= */
+
+function provideCompletionItems(document: vscode.TextDocument, position: vscode.Position): vscode.ProviderResult<vscode.CompletionList> {
+    const state = states.get(document);
+    const cache = state?.activeCache;
+
+    // If we have no cache, return null so VS Code immediately asks the next provider
+    if (!cache) return null;
+
+    const cursorOffset = document.offsetAt(position);
+
+    // Use a small range for context to keep getText fast
+    const contextRange = new vscode.Range(
+        document.positionAt(Math.max(0, cursorOffset - 200)), 
+        position
+    );
+    const textBefore = document.getText(contextRange);
+
+    const isSpace = textBefore.length > 0 && textBefore[textBefore.length - 1] === ' ';
+
+    // Identify exactly where the word-to-match starts in the document
+    const words = textBefore.match(/\p{L}+/gu) || [];
+    if (words.length === 0) return null;
+
+    let suggestions: string[] = [];
+    let wordRange: vscode.Range | undefined;
+    let currentPrefix = "";
+
+    if (isSpace) {
+        const anchor = words[words.length - 1];
+        // The anchor word ends exactly at cursorOffset - 1 (because of the space)
+        const anchorStartOffset = cursorOffset - 1 - anchor.length;
+        
+        suggestions = findFollowers(anchor, anchorStartOffset, cursorOffset, cache);
+    } else {
+        currentPrefix = words.pop()!;
+        const prefixStartOffset = cursorOffset - currentPrefix.length;
+
+        // Define the exact range of the word being replaced
+        wordRange = new vscode.Range(document.positionAt(prefixStartOffset), position);
+
+        const prevWord = words.pop();
+
+        if (prevWord) {
+            // Bigram anchor starts before the prefix
+            // We'll calculate its approximate position to ignore it if needed
+            const prevWordStartOffset = prefixStartOffset - 1 - prevWord.length; 
+            const bigrams = findFollowers(prevWord, prevWordStartOffset, cursorOffset, cache)
+                .filter(w => w.toLowerCase().startsWith(currentPrefix.toLowerCase()));
+            suggestions.push(...bigrams);
+        }
+        
+        suggestions.push(...findPrefixMatches(currentPrefix, prefixStartOffset, cursorOffset, cache));
+    }
+
+    const seen = new Set<string>();
+    const items: vscode.CompletionItem[] = [];
+    const lowerPrefix = currentPrefix.toLowerCase();
+
+    for (const word of suggestions) {
+        // Filter out suggestions identical to what we are typing (single letters, etc.)
+        if (!isSpace && word.toLowerCase() === lowerPrefix) continue;
+
+        if (!seen.has(word)) {
+            seen.add(word);
+            
+            // USE 'FILE' or 'REFERENCE' for a custom icon
+            const item = new vscode.CompletionItem(word, vscode.CompletionItemKind.File);
+            item.detail = "(Hippie)";
+            item.sortText = items.length.toString().padStart(5, '0');
+            
+            // Crucial: define the range so it matches the dictionary provider's range
+            if (wordRange) item.range = wordRange;
+
+            items.push(item);
+        }
+        if (items.length >= MAX_COMPLETIONS) break;
+    }
+
+    // To allow standard providers to show up, 
+    // we return the list but don't mark it as "Incomplete" if we want VS Code 
+    // to merge it with the global word-based cache. 
+    // Also, if items are empty, return null to let other providers take over.
+    if (items.length === 0) return null;
+
+    return new vscode.CompletionList(items, false);
+}
+
+/* ================= REFINED RANKING ================= */
+
+/**
+ * Helper: Find the insertion index in a sorted array of offsets.
+ */
+function findSplitIndex(offsets: number[], target: number): number {
+    let low = 0;
+    let high = offsets.length;
+    while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (offsets[mid] < target) low = mid + 1;
+        else high = mid;
+    }
+    console.log("target " + target);
+    console.log("offsets.length " + offsets.length);
+    console.log("low " + low);
+    return low;
+}
+
+function findFollowers(anchor: string, anchorOffset: number, cursor: number, cache: ProcessedCache): string[] {
+    // 1. Get the list of GLOBAL indices where the anchor word appears
+    const indices = cache.wordToIndices.get(anchor);
+    if (!indices || indices.length === 0) return [];
+
+    const result: string[] = [];
+    const seenWords = new Set<string>();
+    
+    // NEW: Binary search directly into the existing tokens array
+    // This removes the .map() entirely!
+    let low = 0;
+    let high = indices.length;
+    while (low < high) {
+        const mid = (low + high) >>> 1;
+        // Compare against the offset stored in our global token list
+        if (cache.tokens[indices[mid]].offset < anchorOffset) low = mid + 1;
+        else high = mid;
+    }
+    const split = low;
+
+    // 4. BACKWARD CRAWL (Check instances of the anchor appearing BEFORE the cursor)
+    for (let i = split - 1; i >= 0; i--) {
+        const globalTokenIdx = indices[i]; // The ACTUAL position in cache.tokens
+        
+        // Skip the specific instance the user is currently typing
+        if (cache.tokens[globalTokenIdx].offset === anchorOffset) continue;
+
+        // Check the word that follows this specific instance
+        if (globalTokenIdx + 1 < cache.tokens.length) {
+            const next = cache.tokens[globalTokenIdx + 1];
+            // Only suggest if the follower is physically adjacent (within 20 chars)
+            if (next.offset - (cache.tokens[globalTokenIdx].offset + anchor.length) < 20) {
+                if (!seenWords.has(next.word)) {
+                    seenWords.add(next.word);
+                    result.push(next.word);
+                }
+            }
+        }
+        if (result.length >= MAX_COMPLETIONS) return result;
+    }
+
+    // 5. FORWARD CRAWL (Check instances of the anchor appearing AFTER the cursor)
+    for (let i = split; i < indices.length; i++) {
+        const globalTokenIdx = indices[i];
+        if (cache.tokens[globalTokenIdx].offset === anchorOffset) continue;
+
+        if (globalTokenIdx + 1 < cache.tokens.length) {
+            const next = cache.tokens[globalTokenIdx + 1];
+            if (next.offset - (cache.tokens[globalTokenIdx].offset + anchor.length) < 20) {
+                if (!seenWords.has(next.word)) {
+                    seenWords.add(next.word);
+                    result.push(next.word);
+                }
+            }
+        }
+        if (result.length >= MAX_COMPLETIONS) return result;
+    }
+
+    return result;
+}
+
+function findPrefixMatches(prefix: string, prefixOffset: number, cursor: number, cache: ProcessedCache): string[] {
+    const lowerPrefix = prefix.toLowerCase();
+    const result: string[] = [];
+    const seenWords = new Set<string>();
+
+    // Use the PRE-CALCULATED offsets array (O(1) access instead of O(N) allocation)
+    const split = findSplitIndex(cache.tokenOffsets, cursor);
+    
+    // 1. BACKWARD CRAWL (Prioritize matches above the cursor)
+    for (let i = split - 1; i >= 0; i--) {
+        const token = cache.tokens[i];
+        if (token.offset === prefixOffset) continue;
+
+        if (token.word.toLowerCase().startsWith(lowerPrefix) && token.word.toLowerCase() !== lowerPrefix) {
+            if (!seenWords.has(token.word)) {
+                seenWords.add(token.word);
+                result.push(token.word);
+            }
+        }
+        if (result.length >= MAX_COMPLETIONS) return result;
+    }
+
+    // 2. FORWARD CRAWL (Matches below the cursor)
+    for (let i = split; i < cache.tokens.length; i++) {
+        const token = cache.tokens[i];
+        if (token.offset === prefixOffset) continue;
+
+        if (token.word.toLowerCase().startsWith(lowerPrefix) && token.word.toLowerCase() !== lowerPrefix) {
+            if (!seenWords.has(token.word)) {
+                seenWords.add(token.word);
+                result.push(token.word);
+            }
+        }
+        if (result.length >= MAX_COMPLETIONS) return result;
+    }
+
+    return result;
+}
