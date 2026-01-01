@@ -1,9 +1,10 @@
 {
   "name": "vscode-hippie-expand",
-  "displayName": "VSCode Hippie Expand",
+  "displayName": "Hippie Expand",
   "description": "Completion based on words from the current document (proximity, bigrams, cycling)",
   "version": "0.0.1",
   "pricing": "Free",
+  "publisher": "Dmitry Kirsanov",
   "engines": {
     "vscode": "^1.85.0"
   },

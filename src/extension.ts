@@ -32,15 +32,22 @@ class DocumentState {
     constructor(public doc: vscode.TextDocument) {}
 
     public scheduleUpdate(cursorOffset: number) {
+
         // Take a fresh snapshot of the fixed window
         const start = Math.max(0, cursorOffset - WINDOW_SIZE);
-        const end = Math.min(this.doc.getText().length, cursorOffset + WINDOW_SIZE);
-        
-        this.pendingSnapshot = {
-            text: this.doc.getText(new vscode.Range(this.doc.positionAt(start), this.doc.positionAt(end))),
-            startOffset: start,
-            cursorOffset: cursorOffset
-        };
+
+        // Get doc length without a full text dump to avoid lag
+        const lastLine = this.doc.lineAt(this.doc.lineCount - 1);
+        const docLength = this.doc.offsetAt(lastLine.range.end);
+        const end = Math.min(docLength, cursorOffset + WINDOW_SIZE);
+
+        // small optimization: don't bother if our snapshot is moved by 5 chars or less, i.e. don't reindex until we're likely typed at least one whole word
+        if (!this.pendingSnapshot || Math.abs(this.pendingSnapshot.cursorOffset - cursorOffset) > 5) 
+            this.pendingSnapshot = {
+                text: this.doc.getText(new vscode.Range(this.doc.positionAt(start), this.doc.positionAt(end))),
+                startOffset: start,
+                cursorOffset: cursorOffset
+            };
 
         if (!this.isIndexing) {
             this.processNextSnapshot();
@@ -99,60 +106,39 @@ const states = new WeakMap<vscode.TextDocument, DocumentState>();
 
 /* ================= ACTIVATE ================= */
 
-let providerRegistration: vscode.Disposable | undefined;
-
 export function activate(ctx: vscode.ExtensionContext) {
+    let providerRegistration: vscode.Disposable | undefined;
+    let currentSelector: vscode.DocumentSelector = [];
 
-    const getSelector = () => {
+    const registerProvider = () => {
         const config = vscode.workspace.getConfiguration('hippieExpand');
         const languages = config.get<string[]>('languages') || ['*'];
+        
+        // FIX: Deduplicate language list to prevent double-suggestions
+        const uniqueLanguages = [...new Set(languages)];
+        currentSelector = uniqueLanguages.map(lang => ({ language: lang }));
 
-        // Create the selector dynamically from settings
-        const selector: vscode.DocumentSelector = languages.map(lang => ({ language: lang }));
-
-        return selector;
-    }
-
-    // Function to register the provider based on current settings
-    const registerProvider = () => {
-        // Clean up existing registration if it exists
         if (providerRegistration) {
             providerRegistration.dispose();
         }
 
         providerRegistration = vscode.languages.registerCompletionItemProvider(
-            getSelector(),
+            currentSelector,
             { provideCompletionItems },
-            ' ' // Trigger characters
+            ' ' 
         );
-        
-        ctx.subscriptions.push(providerRegistration);
     };
 
-    // Register initially
-    registerProvider();
-
-    // Re-register if the user changes the language list in settings
-    ctx.subscriptions.push(
-        vscode.workspace.onDidChangeConfiguration(e => {
-            if (e.affectsConfiguration('hippieExpand.languages')) {
-                registerProvider();
-            }
-        })
-    );
-    
     const trigger = (editor?: vscode.TextEditor, shouldFlash: boolean = false) => {
-        if (!editor) return;
+        if (!editor || !editor.document) return;
         const doc = editor.document;
 
-        // 1. Check if the document matches our Hippie criteria
-        if (vscode.languages.match(getSelector(), doc) === 0) return;
+        if (vscode.languages.match(currentSelector, doc) === 0) return;
 
         let state = states.get(doc);
         if (!state) {
             state = new DocumentState(doc);
             states.set(doc, state);
-            // Flash ONLY if it's the first time we're seeing this file and it's active
             if (shouldFlash) {
                 vscode.window.setStatusBarMessage('$(zap) Hippie Expand Active', 3000);
             }
@@ -160,21 +146,36 @@ export function activate(ctx: vscode.ExtensionContext) {
         state.scheduleUpdate(doc.offsetAt(editor.selection.active));
     };
 
-    // When switching tabs
-    ctx.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(e => trigger(e, true)));
-    
-    // When typing or moving cursor (don't flash on every move)
-    ctx.subscriptions.push(vscode.window.onDidChangeTextEditorSelection(e => trigger(e.textEditor, false)));
-    
-    // On startup
+    registerProvider();
     if (vscode.window.activeTextEditor) {
         trigger(vscode.window.activeTextEditor, true);
     }
+
+    ctx.subscriptions.push(
+        vscode.workspace.onDidChangeConfiguration(e => {
+            if (e.affectsConfiguration('hippieExpand.languages')) {
+                registerProvider();
+            }
+        }),
+
+        vscode.window.onDidChangeActiveTextEditor(e => trigger(e, true)),
+
+        // use document change listener: rescan if move to area AND start typing
+        vscode.workspace.onDidChangeTextDocument(e => {
+            const editor = vscode.window.activeTextEditor;
+            if (editor && editor.document === e.document) {
+                trigger(editor, false);
+            }
+        }),
+        
+        { dispose: () => providerRegistration?.dispose() }
+    );
 }
 
 /* ================= REFINED PROVIDER ================= */
 
 function provideCompletionItems(document: vscode.TextDocument, position: vscode.Position): vscode.ProviderResult<vscode.CompletionList> {
+
     const state = states.get(document);
     const cache = state?.activeCache;
 
@@ -273,9 +274,6 @@ function findSplitIndex(offsets: number[], target: number): number {
         if (offsets[mid] < target) low = mid + 1;
         else high = mid;
     }
-    console.log("target " + target);
-    console.log("offsets.length " + offsets.length);
-    console.log("low " + low);
     return low;
 }
 
