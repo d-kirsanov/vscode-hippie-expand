@@ -1,5 +1,10 @@
 import * as vscode from 'vscode';
 
+/* TODO
+- store word regexp (used in two places) in settings
+- optimize two binary searches into one, in findSplitIndex and findFollowers
+*/
+
 /* ================= CONFIG ================= */
 
 const SCAN_CHUNK_TIME = 10; // Milliseconds of processing per idle tick
@@ -14,7 +19,7 @@ interface Token {
 interface ProcessedCache {
     tokens: Token[];
     wordToIndices: Map<string, number[]>;
-    tokenOffsets: number[]; // <--- Add this to avoid .map() during search
+    tokenOffsets: number[]; // avoid .map() during search
     cursorOffset: number;
 }
 
@@ -41,8 +46,9 @@ class DocumentState {
         const docLength = this.doc.offsetAt(lastLine.range.end);
         const end = Math.min(docLength, cursorOffset + windowSize);
 
-        // small optimization: don't bother if our snapshot is moved by 5 chars or less, i.e. don't reindex until we're likely typed at least one whole word
+        // small optimization: don't bother if our snapshot is moved by 5 chars or less, i.e. don't do the expensive getText until we're likely typed at least one whole word
         if (!this.pendingSnapshot || Math.abs(this.pendingSnapshot.cursorOffset - cursorOffset) > 5) 
+            // replace the pending (but not yet being indexed) snapshot (while some previous snapshot is being indexed)
             this.pendingSnapshot = {
                 text: this.doc.getText(new vscode.Range(this.doc.positionAt(start), this.doc.positionAt(end))),
                 startOffset: start,
@@ -59,7 +65,7 @@ class DocumentState {
 
         this.isIndexing = true;
         const snapshot = this.pendingSnapshot;
-        this.pendingSnapshot = undefined; // We are now working on the "latest"
+        this.pendingSnapshot = undefined; // stored the latest, working on it, pendingSnapshot is free to accept new snapshots
 
         const tokens: Token[] = [];
         const wordToIndices = new Map<string, number[]>();
@@ -71,11 +77,12 @@ class DocumentState {
 
         while ((match = re.exec(snapshot.text))) {
             const word = match[0];
+            const wordLc = word.toLowerCase();
             const tokenIdx = tokens.length;
             tokens.push({ word, offset: snapshot.startOffset + match.index });
 
-            if (!wordToIndices.has(word)) wordToIndices.set(word, []);
-            wordToIndices.get(word)!.push(tokenIdx);
+            if (!wordToIndices.has(wordLc)) wordToIndices.set(wordLc, []);
+            wordToIndices.get(wordLc)!.push(tokenIdx);
 
             // Yield to event loop if chunk takes too long
             if (Date.now() - lastYield > SCAN_CHUNK_TIME) {
@@ -114,7 +121,7 @@ export function activate(ctx: vscode.ExtensionContext) {
         const config = vscode.workspace.getConfiguration('hippieExpand');
         const languages = config.get<string[]>('languages') || ['*'];
         
-        // FIX: Deduplicate language list to prevent double-suggestions
+        // deduplicate language list to prevent double-suggestions
         const uniqueLanguages = [...new Set(languages)];
         currentSelector = uniqueLanguages.map(lang => ({ language: lang }));
 
@@ -172,7 +179,7 @@ export function activate(ctx: vscode.ExtensionContext) {
     );
 }
 
-/* ================= REFINED PROVIDER ================= */
+/* ================= PROVIDER ================= */
 
 function provideCompletionItems(document: vscode.TextDocument, position: vscode.Position): vscode.ProviderResult<vscode.CompletionList> {
 
@@ -221,7 +228,6 @@ function provideCompletionItems(document: vscode.TextDocument, position: vscode.
 
         if (prevWord) {
             // Bigram anchor starts before the prefix
-            // We'll calculate its approximate position to ignore it if needed
             const prevWordStartOffset = prefixStartOffset - 1 - prevWord.length; 
             const bigrams = findFollowers(prevWord, prevWordStartOffset, cursorOffset, cache, maxCompletions)
                 .filter(w => w.toLowerCase().startsWith(currentPrefix.toLowerCase()));
@@ -231,8 +237,9 @@ function provideCompletionItems(document: vscode.TextDocument, position: vscode.
         suggestions.push(...findPrefixMatches(currentPrefix, prefixStartOffset, cursorOffset, cache, maxCompletions));
     }
 
+    // need to dedupe again because bigram and unigram searches may have returned same words
     const seen = new Set<string>();
-    const items: vscode.CompletionItem[] = [];
+    const items: vscode.CompletionItem[] = []; // build the return list
     const lowerPrefix = currentPrefix.toLowerCase();
 
     for (const word of suggestions) {
@@ -242,7 +249,7 @@ function provideCompletionItems(document: vscode.TextDocument, position: vscode.
         if (!seen.has(word)) {
             seen.add(word);
             
-            // USE 'FILE' or 'REFERENCE' for a custom icon
+            // use 'FILE' for a custom icon
             const item = new vscode.CompletionItem(word, vscode.CompletionItemKind.File);
             item.detail = "(Hippie)";
             item.sortText = items.length.toString().padStart(5, '0');
@@ -255,18 +262,15 @@ function provideCompletionItems(document: vscode.TextDocument, position: vscode.
         if (items.length >= maxCompletions) break;
     }
 
-    // To allow standard providers to show up, 
-    // we return the list but don't mark it as "Incomplete" if we want VS Code 
-    // to merge it with the global word-based cache. 
-    // Also, if items are empty, return null to let other providers take over.
+    // if items are empty, return null to let other providers take over
     if (items.length === 0) {
         return undefined;
     }
 
-    return new vscode.CompletionList(items, true);
+    return new vscode.CompletionList(items, true); // mark as complete
 }
 
-/* ================= REFINED RANKING ================= */
+/* ================= SEARCH ================= */
 
 /**
  * Helper: Find the insertion index in a sorted array of offsets.
@@ -283,15 +287,14 @@ function findSplitIndex(offsets: number[], target: number): number {
 }
 
 function findFollowers(anchor: string, anchorOffset: number, cursor: number, cache: ProcessedCache, max: number): string[] {
-    // 1. Get the list of GLOBAL indices where the anchor word appears
-    const indices = cache.wordToIndices.get(anchor);
+    // Get the list of GLOBAL indices where the anchor word appears
+    const indices = cache.wordToIndices.get(anchor.toLowerCase());
     if (!indices || indices.length === 0) return [];
 
     const result: string[] = [];
     const seenWords = new Set<string>();
     
-    // NEW: Binary search directly into the existing tokens array
-    // This removes the .map() entirely!
+    // Binary search directly into the existing indices array
     let low = 0;
     let high = indices.length;
     while (low < high) {
@@ -302,7 +305,7 @@ function findFollowers(anchor: string, anchorOffset: number, cursor: number, cac
     }
     const split = low;
 
-    // 4. BACKWARD CRAWL (Check instances of the anchor appearing BEFORE the cursor)
+    // BACKWARD CRAWL (Check instances of the anchor appearing BEFORE the cursor)
     for (let i = split - 1; i >= 0; i--) {
         const globalTokenIdx = indices[i]; // The ACTUAL position in cache.tokens
         
@@ -323,7 +326,7 @@ function findFollowers(anchor: string, anchorOffset: number, cursor: number, cac
         if (result.length >= max) return result;
     }
 
-    // 5. FORWARD CRAWL (Check instances of the anchor appearing AFTER the cursor)
+    // FORWARD CRAWL (Check instances of the anchor appearing AFTER the cursor)
     for (let i = split; i < indices.length; i++) {
         const globalTokenIdx = indices[i];
         if (cache.tokens[globalTokenIdx].offset === anchorOffset) continue;
@@ -351,12 +354,13 @@ function findPrefixMatches(prefix: string, prefixOffset: number, cursor: number,
     // Use the PRE-CALCULATED offsets array (O(1) access instead of O(N) allocation)
     const split = findSplitIndex(cache.tokenOffsets, cursor);
     
-    // 1. BACKWARD CRAWL (Prioritize matches above the cursor)
+    // BACKWARD CRAWL (Prioritize matches above the cursor)
     for (let i = split - 1; i >= 0; i--) {
         const token = cache.tokens[i];
         if (token.offset === prefixOffset) continue;
 
-        if (token.word.toLowerCase().startsWith(lowerPrefix) && token.word.toLowerCase() !== lowerPrefix) {
+        const lc = token.word.toLowerCase()
+        if (lc.startsWith(lowerPrefix) && lc !== lowerPrefix) {
             if (!seenWords.has(token.word)) {
                 seenWords.add(token.word);
                 result.push(token.word);
@@ -365,12 +369,13 @@ function findPrefixMatches(prefix: string, prefixOffset: number, cursor: number,
         if (result.length >= max) return result;
     }
 
-    // 2. FORWARD CRAWL (Matches below the cursor)
+    // FORWARD CRAWL (Matches below the cursor)
     for (let i = split; i < cache.tokens.length; i++) {
         const token = cache.tokens[i];
         if (token.offset === prefixOffset) continue;
 
-        if (token.word.toLowerCase().startsWith(lowerPrefix) && token.word.toLowerCase() !== lowerPrefix) {
+        const lc = token.word.toLowerCase()
+        if (lc.startsWith(lowerPrefix) && lc !== lowerPrefix) {
             if (!seenWords.has(token.word)) {
                 seenWords.add(token.word);
                 result.push(token.word);

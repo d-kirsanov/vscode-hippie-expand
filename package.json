@@ -2,7 +2,7 @@
   "name": "hippie-expand",
   "displayName": "Hippie Expand",
   "description": "Context-aware word expansion inspired by Emacs hippie-expand (proximity, bigrams, cycling)",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "pricing": "Free",
   "publisher": "DmitryKirsanov",
   "engines": {

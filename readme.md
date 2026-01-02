@@ -2,7 +2,7 @@
 
 A high-performance, proximity-based completion inspired by the beloved  `hippie-expand` from Emacs.
 
-While standard IntelliSense focuses on types and language grammar, Hippie Expand looks at the text you've actually written. It is best for freeform writing, not for programming. 
+While standard IntelliSense focuses on types and language grammar, Hippie Expand looks at the text you've actually written. It's best used for freeform writing, not for programming. 
 
 ## Features
 
@@ -31,7 +31,7 @@ Words, for Hippie Expand, consist of any Unicode letters, digits, hypen, or apos
 
 ## Why not "Word-Based Suggestions"?
 
-VS Code's built-in `editor.wordBasedSuggestions` is a global "bucket" of words. It doesn't care if a word is 5 lines away or 5,000. Hippie Expand treats your text like a stream of thought: it assumes that what you're looking at right now is the most relevant source for what you are about to type. You don't need to turn off word-based suggestions for Hippie Expand to work. 
+VS Code's built-in `editor.wordBasedSuggestions` is a global bucket of words (it doesn't care if a word is 5 lines away or 5,000) and doesn't support bigrams. Hippie Expand treats your text like a stream of thought: it assumes that what you're looking at right now is the most relevant source for what you are about to type. You don't need to turn off word-based suggestions for Hippie Expand to work. 
 
 ## Limitations
 
