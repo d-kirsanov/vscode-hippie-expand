@@ -2,9 +2,7 @@ import * as vscode from 'vscode';
 
 /* ================= CONFIG ================= */
 
-const WINDOW_SIZE = 200_000; // Fixed window size
 const SCAN_CHUNK_TIME = 10; // Milliseconds of processing per idle tick
-const MAX_COMPLETIONS = 30;
 
 /* ================= TYPES ================= */
 
@@ -32,14 +30,16 @@ class DocumentState {
     constructor(public doc: vscode.TextDocument) {}
 
     public scheduleUpdate(cursorOffset: number) {
+        const config = vscode.workspace.getConfiguration('hippieExpand');
+        const windowSize = config.get<number>('windowSize') || 200000; //
 
         // Take a fresh snapshot of the fixed window
-        const start = Math.max(0, cursorOffset - WINDOW_SIZE);
+        const start = Math.max(0, cursorOffset - windowSize);
 
         // Get doc length without a full text dump to avoid lag
         const lastLine = this.doc.lineAt(this.doc.lineCount - 1);
         const docLength = this.doc.offsetAt(lastLine.range.end);
-        const end = Math.min(docLength, cursorOffset + WINDOW_SIZE);
+        const end = Math.min(docLength, cursorOffset + windowSize);
 
         // small optimization: don't bother if our snapshot is moved by 5 chars or less, i.e. don't reindex until we're likely typed at least one whole word
         if (!this.pendingSnapshot || Math.abs(this.pendingSnapshot.cursorOffset - cursorOffset) > 5) 
@@ -63,7 +63,7 @@ class DocumentState {
 
         const tokens: Token[] = [];
         const wordToIndices = new Map<string, number[]>();
-        const re = /\p{L}+/gu;
+        const re = /[\p{L}\p{N}'-]+/gu;
         
         // Chunked processing to keep UI responsive
         let match;
@@ -125,7 +125,7 @@ export function activate(ctx: vscode.ExtensionContext) {
         providerRegistration = vscode.languages.registerCompletionItemProvider(
             currentSelector,
             { provideCompletionItems },
-            ' ' 
+            ' ', '-', '\'', ...'0123456789' 
         );
     };
 
@@ -140,7 +140,7 @@ export function activate(ctx: vscode.ExtensionContext) {
             state = new DocumentState(doc);
             states.set(doc, state);
             if (shouldFlash) {
-                vscode.window.setStatusBarMessage('$(zap) Hippie Expand Active', 3000);
+                vscode.window.setStatusBarMessage('☮ Hippie Expand Active', 3000);
             }
         }
         state.scheduleUpdate(doc.offsetAt(editor.selection.active));
@@ -182,6 +182,9 @@ function provideCompletionItems(document: vscode.TextDocument, position: vscode.
     // If we have no cache, return null so VS Code immediately asks the next provider
     if (!cache) return null;
 
+    const config = vscode.workspace.getConfiguration('hippieExpand');
+    const maxCompletions = config.get<number>('maxCompletions') || 10; 
+
     const cursorOffset = document.offsetAt(position);
 
     // Use a small range for context to keep getText fast
@@ -194,7 +197,7 @@ function provideCompletionItems(document: vscode.TextDocument, position: vscode.
     const isSpace = textBefore.length > 0 && textBefore[textBefore.length - 1] === ' ';
 
     // Identify exactly where the word-to-match starts in the document
-    const words = textBefore.match(/\p{L}+/gu) || [];
+    const words = textBefore.match(/[\p{L}\p{N}'-]+/gu) || [];
     if (words.length === 0) return null;
 
     let suggestions: string[] = [];
@@ -206,7 +209,7 @@ function provideCompletionItems(document: vscode.TextDocument, position: vscode.
         // The anchor word ends exactly at cursorOffset - 1 (because of the space)
         const anchorStartOffset = cursorOffset - 1 - anchor.length;
         
-        suggestions = findFollowers(anchor, anchorStartOffset, cursorOffset, cache);
+        suggestions = findFollowers(anchor, anchorStartOffset, cursorOffset, cache, maxCompletions);
     } else {
         currentPrefix = words.pop()!;
         const prefixStartOffset = cursorOffset - currentPrefix.length;
@@ -220,12 +223,12 @@ function provideCompletionItems(document: vscode.TextDocument, position: vscode.
             // Bigram anchor starts before the prefix
             // We'll calculate its approximate position to ignore it if needed
             const prevWordStartOffset = prefixStartOffset - 1 - prevWord.length; 
-            const bigrams = findFollowers(prevWord, prevWordStartOffset, cursorOffset, cache)
+            const bigrams = findFollowers(prevWord, prevWordStartOffset, cursorOffset, cache, maxCompletions)
                 .filter(w => w.toLowerCase().startsWith(currentPrefix.toLowerCase()));
             suggestions.push(...bigrams);
         }
         
-        suggestions.push(...findPrefixMatches(currentPrefix, prefixStartOffset, cursorOffset, cache));
+        suggestions.push(...findPrefixMatches(currentPrefix, prefixStartOffset, cursorOffset, cache, maxCompletions));
     }
 
     const seen = new Set<string>();
@@ -249,16 +252,18 @@ function provideCompletionItems(document: vscode.TextDocument, position: vscode.
 
             items.push(item);
         }
-        if (items.length >= MAX_COMPLETIONS) break;
+        if (items.length >= maxCompletions) break;
     }
 
     // To allow standard providers to show up, 
     // we return the list but don't mark it as "Incomplete" if we want VS Code 
     // to merge it with the global word-based cache. 
     // Also, if items are empty, return null to let other providers take over.
-    if (items.length === 0) return null;
+    if (items.length === 0) {
+        return undefined;
+    }
 
-    return new vscode.CompletionList(items, false);
+    return new vscode.CompletionList(items, true);
 }
 
 /* ================= REFINED RANKING ================= */
@@ -277,7 +282,7 @@ function findSplitIndex(offsets: number[], target: number): number {
     return low;
 }
 
-function findFollowers(anchor: string, anchorOffset: number, cursor: number, cache: ProcessedCache): string[] {
+function findFollowers(anchor: string, anchorOffset: number, cursor: number, cache: ProcessedCache, max: number): string[] {
     // 1. Get the list of GLOBAL indices where the anchor word appears
     const indices = cache.wordToIndices.get(anchor);
     if (!indices || indices.length === 0) return [];
@@ -315,7 +320,7 @@ function findFollowers(anchor: string, anchorOffset: number, cursor: number, cac
                 }
             }
         }
-        if (result.length >= MAX_COMPLETIONS) return result;
+        if (result.length >= max) return result;
     }
 
     // 5. FORWARD CRAWL (Check instances of the anchor appearing AFTER the cursor)
@@ -332,13 +337,13 @@ function findFollowers(anchor: string, anchorOffset: number, cursor: number, cac
                 }
             }
         }
-        if (result.length >= MAX_COMPLETIONS) return result;
+        if (result.length >= max) return result;
     }
 
     return result;
 }
 
-function findPrefixMatches(prefix: string, prefixOffset: number, cursor: number, cache: ProcessedCache): string[] {
+function findPrefixMatches(prefix: string, prefixOffset: number, cursor: number, cache: ProcessedCache, max: number): string[] {
     const lowerPrefix = prefix.toLowerCase();
     const result: string[] = [];
     const seenWords = new Set<string>();
@@ -357,7 +362,7 @@ function findPrefixMatches(prefix: string, prefixOffset: number, cursor: number,
                 result.push(token.word);
             }
         }
-        if (result.length >= MAX_COMPLETIONS) return result;
+        if (result.length >= max) return result;
     }
 
     // 2. FORWARD CRAWL (Matches below the cursor)
@@ -371,7 +376,7 @@ function findPrefixMatches(prefix: string, prefixOffset: number, cursor: number,
                 result.push(token.word);
             }
         }
-        if (result.length >= MAX_COMPLETIONS) return result;
+        if (result.length >= max) return result;
     }
 
     return result;

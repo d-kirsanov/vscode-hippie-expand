@@ -1,24 +1,35 @@
 {
-  "name": "vscode-hippie-expand",
+  "name": "hippie-expand",
   "displayName": "Hippie Expand",
-  "description": "Completion based on words from the current document (proximity, bigrams, cycling)",
-  "version": "0.0.1",
+  "description": "Context-aware word expansion inspired by Emacs hippie-expand (proximity, bigrams, cycling)",
+  "version": "0.1.0",
   "pricing": "Free",
-  "publisher": "Dmitry Kirsanov",
+  "publisher": "DmitryKirsanov",
   "engines": {
     "vscode": "^1.85.0"
   },
   "activationEvents": [
     "onStartupFinished"
   ],
+  "icon": "images/icon.png",
   "contributes": {
     "configuration": {
       "title": "Hippie Expand",
       "properties": {
         "hippieExpand.languages": {
           "type": "array",
-          "default": ["markdown", "plaintext", "myary"],
+          "default": ["markdown", "plaintext"],
           "description": "List of language IDs where Hippie Expand should be active."
+        },
+        "hippieExpand.windowSize": {
+          "type": "integer",
+          "default": 200000,
+          "description": "Number of characters to index around the cursor (the 'scanning window')."
+        },
+        "hippieExpand.maxCompletions": {
+          "type": "integer",
+          "default": 10,
+          "description": "Maximum number of suggestions to return in the completion list."
         }
       }
     }
