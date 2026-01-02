@@ -2,7 +2,7 @@
   "name": "hippie-expand",
   "displayName": "Hippie Expand",
   "description": "Context-aware word expansion inspired by Emacs hippie-expand (proximity, bigrams, cycling)",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "pricing": "Free",
   "publisher": "DmitryKirsanov",
   "engines": {
@@ -46,6 +46,6 @@
     "type": "git",
     "url": "https://github.com/d-kirsanov/vscode-hippie-expand.git"
   },
-  "homepage": "https://github.com/microsoft/vscode-wordcount/blob/main/README.md",
+  "homepage": "https://github.com/d-kirsanov/vscode-hippie-expand",
   "license": "MIT"
 }
